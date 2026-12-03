@@ -44,6 +44,30 @@ A storage plugin to leverage a GCS bucket as kestra's internal storage layer.
 ![Kestra orchestrator](https://kestra.io/video.gif)
 
 
+## Proxy
+
+When GCS and the Google authentication endpoints are only reachable through an HTTP proxy (optionally with Basic authentication), set `proxy`. It applies to the storage calls and to the credential calls (token refresh, default credentials, IAM `signBlob`), and takes precedence over the JVM proxy flags and the `HTTP(S)_PROXY` environment variables.
+
+```yaml
+kestra:
+  storage:
+    type: gcs
+    gcs:
+      bucket: my-bucket
+      proxy:
+        type: HTTP
+        address: proxy.example.com
+        port: 3128
+        username: kestra
+        password: ${GCS_PROXY_PASSWORD}
+```
+
+* `type` must be `HTTP`: it defaults to `DIRECT` (no proxy) and `SOCKS` is rejected.
+* `port` is required, and `username` and `password` must be set together.
+* The GCE metadata server (default credentials on GCE and GKE) is always reached directly.
+* Values are read as is from the server configuration (no Pebble rendering).
+
+
 ## Documentation
 * Full documentation can be found under [kestra.io/docs](https://kestra.io/docs)
 * Documentation for developing a plugin is included in the [Plugin Developer Guide](https://kestra.io/docs/plugin-developer-guide/).

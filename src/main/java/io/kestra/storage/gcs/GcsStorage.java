@@ -21,11 +21,13 @@ import java.util.stream.Stream;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import com.google.api.client.http.apache.v2.ApacheHttpTransport;
 import com.google.api.gax.paging.Page;
 import com.google.auth.ServiceAccountSigner;
 import com.google.cloud.WriteChannel;
 import com.google.cloud.storage.*;
 
+import io.kestra.core.http.client.configurations.ProxyConfiguration;
 import io.kestra.core.models.annotations.Plugin;
 import io.kestra.core.models.annotations.PluginProperty;
 import io.kestra.core.storages.FileAttributes;
@@ -78,14 +80,22 @@ public class GcsStorage implements StorageInterface, PresignableStorage, GcsConf
 
     private String projectId;
 
+    private ProxyConfiguration proxy;
+
     @Hidden
     @Getter(AccessLevel.PRIVATE)
     private Storage storage;
 
+    @Hidden
+    @Getter(AccessLevel.PRIVATE)
+    private ApacheHttpTransport transport;
+
     /** {@inheritDoc} **/
     @Override
     public void init() {
-        this.storage = GcsClientFactory.of(this);
+        var client = GcsClientFactory.create(this);
+        this.storage = client.storage();
+        this.transport = client.transport();
     }
 
     /** {@inheritDoc} **/
@@ -97,6 +107,9 @@ public class GcsStorage implements StorageInterface, PresignableStorage, GcsConf
             } catch (Exception e) {
                 log.warn("Failed to close GcsStorage", e);
             }
+        }
+        if (this.transport != null) {
+            GcsClientFactory.closeQuietly(this.transport);
         }
     }
 
