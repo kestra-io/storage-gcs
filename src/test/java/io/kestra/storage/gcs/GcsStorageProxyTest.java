@@ -2,14 +2,23 @@ package io.kestra.storage.gcs;
 
 import java.io.IOException;
 import java.net.InetAddress;
+import java.net.Proxy;
 import java.net.ServerSocket;
+import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.security.KeyPairGenerator;
+import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Base64;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 
 import org.junit.jupiter.api.Test;
 
 import com.google.cloud.NoCredentials;
+import com.google.cloud.http.HttpTransportOptions;
 import com.google.cloud.storage.BlobId;
 import com.google.cloud.storage.StorageOptions;
 
@@ -25,7 +34,7 @@ class GcsStorageProxyTest {
 
     private static ProxyConfiguration proxyConfiguration(int port, String password) {
         return ProxyConfiguration.builder()
-            .type(Property.ofValue(java.net.Proxy.Type.HTTP))
+            .type(Property.ofValue(Proxy.Type.HTTP))
             .address(Property.ofValue("localhost"))
             .port(Property.ofValue(port))
             .username(Property.ofValue("kestra"))
@@ -79,7 +88,7 @@ class GcsStorageProxyTest {
                         .setProjectId("project")
                         .setCredentials(NoCredentials.getInstance())
                         .setHost("http://localhost:" + upstream.getLocalPort())
-                        .setTransportOptions(com.google.cloud.http.HttpTransportOptions.newBuilder().setHttpTransportFactory(() -> client).build())
+                        .setTransportOptions(HttpTransportOptions.newBuilder().setHttpTransportFactory(() -> client).build())
                         .build()
                         .getService();
 
@@ -102,7 +111,7 @@ class GcsStorageProxyTest {
             var gcs = storage(proxy.port(), "s3cr3t", serviceAccountKey());
             gcs.init();
             try {
-                assertThrows(Exception.class, () -> gcs.getInstanceResource(null, java.net.URI.create("/missing")));
+                assertThrows(Exception.class, () -> gcs.getInstanceResource(null, URI.create("/missing")));
             } finally {
                 gcs.close();
             }
@@ -119,9 +128,13 @@ class GcsStorageProxyTest {
             var gcs = storage(proxy.port(), "wr0ng-p4ss", serviceAccountKey());
             gcs.init();
             try {
-                var e = assertThrows(Exception.class, () -> gcs.getInstanceResource(null, java.net.URI.create("/missing")));
-                assertThat(String.valueOf(e), not(containsString("wr0ng-p4ss")));
-                assertThat(String.valueOf(e), not(containsString("kestra:")));
+                var e = assertThrows(Exception.class, () -> gcs.getInstanceResource(null, URI.create("/missing")));
+                var leaked = String.valueOf(e) + Arrays.toString(e.getStackTrace());
+                var base64 = Base64.getEncoder().encodeToString("kestra:wr0ng-p4ss".getBytes(StandardCharsets.UTF_8));
+                assertThat(leaked, not(containsString("wr0ng-p4ss")));
+                assertThat(leaked, not(containsString("kestra:")));
+                assertThat(leaked, not(containsString(base64)));
+                assertThat(leaked, not(containsString("Basic " + base64)));
             } finally {
                 gcs.close();
             }
@@ -136,5 +149,77 @@ class GcsStorageProxyTest {
         gcs.init();
         gcs.close();
         gcs.close();
+    }
+
+    @Test
+    void createWiresTheProxiedTransportIntoTheStorage() throws Exception {
+        var client = GcsClientFactory.create(storage(3128, "s3cr3t", serviceAccountKey()));
+        try {
+            var options = (HttpTransportOptions) client.storage().getOptions().getTransportOptions();
+
+            assertThat(client.transport(), is(notNullValue()));
+            assertThat(options.getHttpTransportFactory().create(), is(sameInstance(client.transport())));
+        } finally {
+            client.storage().close();
+            GcsClientFactory.closeQuietly(client.transport());
+        }
+    }
+
+    @Test
+    void connectionsPerRouteAreNotCappedAtTheApacheDefault() throws Exception {
+        var concurrent = 25;
+        var arrived = new CountDownLatch(concurrent);
+        var upstreamPool = Executors.newCachedThreadPool();
+        var callers = Executors.newFixedThreadPool(concurrent);
+        try (var upstream = new ServerSocket(0, 100, InetAddress.getLoopbackAddress())) {
+            upstreamPool.submit(() ->
+            {
+                while (!upstream.isClosed()) {
+                    var socket = upstream.accept();
+                    upstreamPool.submit(() ->
+                    {
+                        try (socket) {
+                            socket.getInputStream().read(new byte[8192]);
+                            arrived.countDown();
+                            // hold every response until all the connections are open at the same time
+                            arrived.await(10, TimeUnit.SECONDS);
+                            socket.getOutputStream().write(NOT_FOUND.getBytes(StandardCharsets.ISO_8859_1));
+                        } catch (Exception ignored) {
+                            // closed by the test
+                        }
+                        return null;
+                    });
+                }
+                return null;
+            });
+
+            try (var proxy = new TestHttpProxy("kestra", "s3cr3t", "localhost", upstream.getLocalPort())) {
+                var transport = GcsClientFactory.transport(GcsProxySettings.resolve(proxyConfiguration(proxy.port(), "s3cr3t")).orElseThrow());
+                try {
+                    var storage = StorageOptions.newBuilder()
+                        .setProjectId("project")
+                        .setCredentials(NoCredentials.getInstance())
+                        .setHost("http://localhost:" + upstream.getLocalPort())
+                        .setTransportOptions(HttpTransportOptions.newBuilder().setHttpTransportFactory(() -> transport).build())
+                        .build()
+                        .getService();
+
+                    var calls = new ArrayList<Future<?>>();
+                    for (var i = 0; i < concurrent; i++) {
+                        calls.add(callers.submit(() -> storage.get(BlobId.of("bucket", "missing"))));
+                    }
+
+                    assertThat(arrived.await(10, TimeUnit.SECONDS), is(true));
+                    for (var call : calls) {
+                        call.get(10, TimeUnit.SECONDS);
+                    }
+                } finally {
+                    GcsClientFactory.closeQuietly(transport);
+                }
+            }
+        } finally {
+            callers.shutdownNow();
+            upstreamPool.shutdownNow();
+        }
     }
 }

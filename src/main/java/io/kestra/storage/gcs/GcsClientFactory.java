@@ -19,6 +19,10 @@ import com.google.cloud.storage.StorageOptions;
 import lombok.SneakyThrows;
 
 public class GcsClientFactory {
+    // The default Apache builder caps a route at 20 connections with no wait timeout, and behind a proxy every call
+    // shares one route: 20 open object readers would block all other storage calls. NetHttpTransport has no such cap.
+    private static final int MAX_PROXY_CONNECTIONS = 500;
+
     /**
      * A storage client with the proxied transport it owns, if any. The transport must be closed with the client.
      */
@@ -48,7 +52,9 @@ public class GcsClientFactory {
         var proxyHost = new HttpHost(proxy.host(), proxy.port());
         var builder = ApacheHttpTransport.newDefaultHttpClientBuilder()
             // setProxy would be ignored: the default builder already sets a SystemDefaultRoutePlanner
-            .setRoutePlanner(new MetadataBypassRoutePlanner(proxyHost));
+            .setRoutePlanner(new MetadataBypassRoutePlanner(proxyHost))
+            .setMaxConnPerRoute(MAX_PROXY_CONNECTIONS)
+            .setMaxConnTotal(MAX_PROXY_CONNECTIONS);
 
         if (proxy.hasCredentials()) {
             var provider = new BasicCredentialsProvider();
@@ -66,6 +72,7 @@ public class GcsClientFactory {
         return create(config).storage();
     }
 
+    @SneakyThrows
     static Client create(final GcsConfig config) {
         var proxy = GcsProxySettings.resolve(config.getProxy());
         if (proxy.isEmpty()) {
@@ -91,7 +98,7 @@ public class GcsClientFactory {
                 .build()
                 .getService();
             return new Client(storage, transport);
-        } catch (RuntimeException e) {
+        } catch (Exception e) {
             closeQuietly(transport);
             throw e;
         }
