@@ -342,6 +342,8 @@ public class GcsStorage implements StorageInterface, PresignableStorage, GcsConf
             options.add(Storage.SignUrlOption.withExtHeaders(headers));
         }
 
+        GcsClientFactory.federatedSigner(this.storage.getOptions()).ifPresent(signer -> options.add(Storage.SignUrlOption.signWith(signer)));
+
         var ttlSeconds = Math.min(request.ttl().toSeconds(), MAX_SIGNED_URL_TTL.toSeconds());
         try {
             var url = this.storage.signUrl(BlobInfo.newBuilder(blob(path)).build(), ttlSeconds, TimeUnit.SECONDS, options.toArray(Storage.SignUrlOption[]::new));

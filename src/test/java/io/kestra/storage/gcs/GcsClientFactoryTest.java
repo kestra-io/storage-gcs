@@ -8,32 +8,32 @@ import org.junit.jupiter.api.Test;
 
 import com.google.auth.ServiceAccountSigner;
 import com.google.auth.oauth2.GoogleCredentials;
+import com.google.cloud.storage.StorageOptions;
 
 import static org.hamcrest.MatcherAssert.assertThat;
-import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.is;
-import static org.hamcrest.Matchers.sameInstance;
 
 class GcsClientFactoryTest {
     private static final String SERVICE_ACCOUNT = "storage-gcs-unit-test@kestra-dev.iam.gserviceaccount.com";
 
     @Test
     void shouldSignAsTheImpersonatedServiceAccountGivenFederatedCredentials() throws IOException {
-        var federated = federated("""
+        var options = options(federated("""
             "service_account_impersonation_url": "https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/%s:generateAccessToken",
-            """.formatted(SERVICE_ACCOUNT));
+            """.formatted(SERVICE_ACCOUNT)));
 
-        var credentials = GcsClientFactory.signing(federated, null);
+        var signer = GcsClientFactory.federatedSigner(options);
 
-        assertThat(credentials, instanceOf(ServiceAccountSigner.class));
-        assertThat(((ServiceAccountSigner) credentials).getAccount(), is(SERVICE_ACCOUNT));
+        assertThat(signer.map(ServiceAccountSigner::getAccount).orElse(null), is(SERVICE_ACCOUNT));
     }
 
     @Test
-    void shouldKeepFederatedCredentialsWithoutAServiceAccount() throws IOException {
-        var federated = federated("");
+    void shouldHaveNoSignerGivenFederatedCredentialsWithoutAServiceAccount() throws IOException {
+        assertThat(GcsClientFactory.federatedSigner(options(federated(""))).isEmpty(), is(true));
+    }
 
-        assertThat(GcsClientFactory.signing(federated, null), sameInstance(federated));
+    private static StorageOptions options(GoogleCredentials credentials) {
+        return StorageOptions.newBuilder().setCredentials(credentials).setProjectId("kestra-dev").build();
     }
 
     private static GoogleCredentials federated(String impersonation) throws IOException {

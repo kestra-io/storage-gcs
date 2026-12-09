@@ -3,6 +3,7 @@ package io.kestra.storage.gcs;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.util.List;
+import java.util.Optional;
 
 import org.apache.http.HttpHost;
 import org.apache.http.auth.AuthScope;
@@ -10,6 +11,7 @@ import org.apache.http.auth.UsernamePasswordCredentials;
 import org.apache.http.impl.client.BasicCredentialsProvider;
 
 import com.google.api.client.http.apache.v2.ApacheHttpTransport;
+import com.google.auth.ServiceAccountSigner;
 import com.google.auth.http.HttpTransportFactory;
 import com.google.auth.oauth2.ExternalAccountCredentials;
 import com.google.auth.oauth2.GoogleCredentials;
@@ -47,27 +49,30 @@ public class GcsClientFactory {
                 : ServiceAccountCredentials.fromStream(stream, transportFactory);
         }
 
-        return signing(
-            transportFactory == null
-                ? GoogleCredentials.getApplicationDefault()
-                : GoogleCredentials.getApplicationDefault(transportFactory),
-            transportFactory
-        );
+        return transportFactory == null
+            ? GoogleCredentials.getApplicationDefault()
+            : GoogleCredentials.getApplicationDefault(transportFactory);
     }
 
     /**
-     * Workload identity federation credentials that impersonate a service account cannot sign URLs themselves:
-     * impersonating that account explicitly signs them through the IAM API, which needs
-     * {@code iam.serviceAccounts.signBlob} on it.
+     * A signer for workload identity federation credentials that impersonate a service account, which hold no key and
+     * cannot sign URLs themselves. It signs through the IAM API with those credentials, so it needs
+     * {@code iam.serviceAccounts.signBlob} on the service account, and only for presigning.
      */
-    static GoogleCredentials signing(final GoogleCredentials credentials, final HttpTransportFactory transportFactory) {
-        if (!(credentials instanceof ExternalAccountCredentials external) || external.getServiceAccountEmail() == null) {
-            return credentials;
+    static Optional<ServiceAccountSigner> federatedSigner(final StorageOptions options) {
+        if (!(options.getCredentials() instanceof ExternalAccountCredentials external) || external.getServiceAccountEmail() == null) {
+            return Optional.empty();
         }
 
-        return transportFactory == null
-            ? ImpersonatedCredentials.create(external, external.getServiceAccountEmail(), null, CLOUD_PLATFORM_SCOPE, IMPERSONATED_TOKEN_LIFETIME_SECONDS)
-            : ImpersonatedCredentials.create(external, external.getServiceAccountEmail(), null, CLOUD_PLATFORM_SCOPE, IMPERSONATED_TOKEN_LIFETIME_SECONDS, transportFactory);
+        var transportFactory = options.getTransportOptions() instanceof HttpTransportOptions http ? http.getHttpTransportFactory() : null;
+        return Optional.of(ImpersonatedCredentials.create(
+            external,
+            external.getServiceAccountEmail(),
+            null,
+            CLOUD_PLATFORM_SCOPE,
+            IMPERSONATED_TOKEN_LIFETIME_SECONDS,
+            transportFactory
+        ));
     }
 
     static ApacheHttpTransport transport(final GcsProxySettings proxy) {
