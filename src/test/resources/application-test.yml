@@ -13,4 +13,4 @@ kestra:
   storage:
     type: gcs
     gcs:
-      bucket: "${GCS_TEST_BUCKET}"
+      bucket: "kestra-unit-test"
