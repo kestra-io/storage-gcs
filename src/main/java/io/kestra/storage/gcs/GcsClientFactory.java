@@ -2,6 +2,7 @@ package io.kestra.storage.gcs;
 
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
+import java.util.List;
 
 import org.apache.http.HttpHost;
 import org.apache.http.auth.AuthScope;
@@ -10,7 +11,9 @@ import org.apache.http.impl.client.BasicCredentialsProvider;
 
 import com.google.api.client.http.apache.v2.ApacheHttpTransport;
 import com.google.auth.http.HttpTransportFactory;
+import com.google.auth.oauth2.ExternalAccountCredentials;
 import com.google.auth.oauth2.GoogleCredentials;
+import com.google.auth.oauth2.ImpersonatedCredentials;
 import com.google.auth.oauth2.ServiceAccountCredentials;
 import com.google.cloud.http.HttpTransportOptions;
 import com.google.cloud.storage.Storage;
@@ -21,6 +24,8 @@ import lombok.SneakyThrows;
 public class GcsClientFactory {
     // Apache caps a route at 20 connections by default, and every proxied call shares one route.
     private static final int MAX_PROXY_CONNECTIONS = 500;
+    private static final List<String> CLOUD_PLATFORM_SCOPE = List.of("https://www.googleapis.com/auth/cloud-platform");
+    private static final int IMPERSONATED_TOKEN_LIFETIME_SECONDS = 3600;
 
     /**
      * A storage client with the proxied transport it owns, if any. The transport must be closed with the client.
@@ -42,9 +47,27 @@ public class GcsClientFactory {
                 : ServiceAccountCredentials.fromStream(stream, transportFactory);
         }
 
+        return signing(
+            transportFactory == null
+                ? GoogleCredentials.getApplicationDefault()
+                : GoogleCredentials.getApplicationDefault(transportFactory),
+            transportFactory
+        );
+    }
+
+    /**
+     * Workload identity federation credentials that impersonate a service account cannot sign URLs themselves:
+     * impersonating that account explicitly signs them through the IAM API, which needs
+     * {@code iam.serviceAccounts.signBlob} on it.
+     */
+    static GoogleCredentials signing(final GoogleCredentials credentials, final HttpTransportFactory transportFactory) {
+        if (!(credentials instanceof ExternalAccountCredentials external) || external.getServiceAccountEmail() == null) {
+            return credentials;
+        }
+
         return transportFactory == null
-            ? GoogleCredentials.getApplicationDefault()
-            : GoogleCredentials.getApplicationDefault(transportFactory);
+            ? ImpersonatedCredentials.create(external, external.getServiceAccountEmail(), null, CLOUD_PLATFORM_SCOPE, IMPERSONATED_TOKEN_LIFETIME_SECONDS)
+            : ImpersonatedCredentials.create(external, external.getServiceAccountEmail(), null, CLOUD_PLATFORM_SCOPE, IMPERSONATED_TOKEN_LIFETIME_SECONDS, transportFactory);
     }
 
     static ApacheHttpTransport transport(final GcsProxySettings proxy) {
