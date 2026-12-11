@@ -68,9 +68,9 @@ public class GcsStorage implements StorageInterface, PresignableStorage, GcsConf
     private static final int BATCH_SUBMIT_MAX_ATTEMPTS = 5;
     private static final int MAX_FAILED_URIS_IN_MESSAGE = 10;
 
-    // Mutable only so tests can shrink the exponential backoff (500ms, 1s, 2s, 4s, capped at 8s, with jitter).
-    static long retryBackoffBaseMs = 500;
-    static long retryBackoffCapMs = 8_000;
+    // Exponential backoff with jitter: 500ms, 1s, 2s, 4s, capped at 8s.
+    private static final long RETRY_BACKOFF_BASE_MS = 500;
+    private static final long RETRY_BACKOFF_CAP_MS = 8_000;
 
     private static final Duration MAX_SIGNED_URL_TTL = Duration.ofDays(7);
     private static final String CANNOT_SIGN_MESSAGE = "The GCS credentials of bucket '%s' cannot sign URLs. Configure a service account key, or grant 'iam.serviceAccounts.signBlob' to the service account of the default credentials.";
@@ -681,7 +681,7 @@ public class GcsStorage implements StorageInterface, PresignableStorage, GcsConf
         if (attempt >= BATCH_SUBMIT_MAX_ATTEMPTS) {
             return;
         }
-        log.warn("GCS batch delete: {} object(s) failed with a transient error (code {}) on attempt {}/{}, retrying: {}",
+        log.warn("GCS batch delete: {} object(s) failed (code {}) on attempt {}/{}, retrying: {}",
             count, cause.getCode(), attempt, BATCH_SUBMIT_MAX_ATTEMPTS, cause.getMessage());
         sleepBackoff(attempt);
     }
@@ -691,7 +691,7 @@ public class GcsStorage implements StorageInterface, PresignableStorage, GcsConf
     }
 
     private static void sleepBackoff(int attempt) {
-        var delay = Math.min(retryBackoffCapMs, retryBackoffBaseMs << Math.min(attempt - 1, 20));
+        var delay = Math.min(RETRY_BACKOFF_CAP_MS, RETRY_BACKOFF_BASE_MS << Math.min(attempt - 1, 20));
         var jittered = delay / 2 + ThreadLocalRandom.current().nextLong(delay / 2 + 1);
         try {
             Thread.sleep(jittered);

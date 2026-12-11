@@ -16,7 +16,6 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.regex.Pattern;
 
 import org.junit.jupiter.api.AfterEach;
-import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import com.google.cloud.NoCredentials;
@@ -48,21 +47,9 @@ class GcsBatchDeleteRetryTest {
     private HttpServer server;
     private final AtomicInteger batchCalls = new AtomicInteger();
     private final List<List<String>> batchedNames = new CopyOnWriteArrayList<>();
-    private long previousBase;
-    private long previousCap;
-
-    @BeforeEach
-    void shrinkBackoff() {
-        previousBase = GcsStorage.retryBackoffBaseMs;
-        previousCap = GcsStorage.retryBackoffCapMs;
-        GcsStorage.retryBackoffBaseMs = 1;
-        GcsStorage.retryBackoffCapMs = 4;
-    }
 
     @AfterEach
     void stop() {
-        GcsStorage.retryBackoffBaseMs = previousBase;
-        GcsStorage.retryBackoffCapMs = previousCap;
         if (server != null) {
             server.stop(0);
         }
@@ -167,7 +154,7 @@ class GcsBatchDeleteRetryTest {
         var storage = StorageOptions.newBuilder()
             .setProjectId("project")
             .setCredentials(NoCredentials.getInstance())
-            .setHost("http://localhost:" + server.getAddress().getPort())
+            .setHost("http://" + server.getAddress().getHostString() + ":" + server.getAddress().getPort())
             .build()
             .getService();
 
