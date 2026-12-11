@@ -619,8 +619,11 @@ public class GcsStorage implements StorageInterface, PresignableStorage, GcsConf
         var fatal = new LinkedHashMap<URI, StorageException>();
         StorageException last = null;
         var attempts = 0;
+        // consecutive rounds without progress; reset whenever a round settles at least one object, so a huge
+        // delete made of many sub-batches is not failed by scattered transient errors that each make progress
+        var stalled = 0;
 
-        while (!pending.isEmpty() && attempts < BATCH_SUBMIT_MAX_ATTEMPTS) {
+        while (!pending.isEmpty() && stalled < BATCH_SUBMIT_MAX_ATTEMPTS) {
             attempts++;
             var batch = this.storage.batch();
             var results = new LinkedHashMap<URI, StorageBatchResult<Boolean>>();
@@ -636,24 +639,27 @@ public class GcsStorage implements StorageInterface, PresignableStorage, GcsConf
             var submitRetryable = submitError != null && submitError.isRetryable();
 
             var next = new LinkedHashMap<URI, BlobId>();
-            StorageException roundError = submitError;
+            var roundError = submitError;
             for (var entry : results.entrySet()) {
                 var uri = entry.getKey();
                 var result = entry.getValue();
-                if (result != null && !result.completed()) {
-                    // only after a failed submit: this object's sub-batch never ran
-                    if (submitRetryable) {
-                        maybeDeleted.add(uri);
-                        next.put(uri, pending.get(uri));
-                    } else {
+                if (!result.completed()) {
+                    if (submitError == null) {
+                        // 2xx batch response without this object's part: its outcome is unknown, so retry it
+                        roundError = new StorageException(0, "GCS batch response is missing the result for this object");
+                        last = roundError;
+                    } else if (!submitRetryable) {
                         fatal.put(uri, submitError);
+                        continue;
                     }
+                    // otherwise the submit failed and this object's sub-batch never ran
+                    maybeDeleted.add(uri);
+                    next.put(uri, pending.get(uri));
                     continue;
                 }
                 try {
-                    var deleted = result != null && Boolean.TRUE.equals(result.get());
                     // a 404 after a transient failure means an earlier attempt did delete the object
-                    outcome.put(uri, deleted || (result != null && maybeDeleted.contains(uri)));
+                    outcome.put(uri, Boolean.TRUE.equals(result.get()) || maybeDeleted.contains(uri));
                 } catch (StorageException e) {
                     last = e;
                     if (e.isRetryable()) {
@@ -665,13 +671,16 @@ public class GcsStorage implements StorageInterface, PresignableStorage, GcsConf
                     }
                 }
             }
+            var progressed = next.size() < pending.size();
             pending = next;
             // a non-retryable submit failure (e.g. 401/403) will not heal by retrying
             if (submitError != null && !submitRetryable) {
                 break;
             }
+            // a round that settled something counts as the first attempt of a new series
+            stalled = progressed ? 1 : stalled + 1;
             if (!next.isEmpty()) {
-                retryRound(attempts, next.size(), roundError);
+                retryRound(stalled, next.size(), roundError);
             }
         }
 
@@ -682,9 +691,9 @@ public class GcsStorage implements StorageInterface, PresignableStorage, GcsConf
         var failed = new ArrayList<URI>(fatal.keySet());
         failed.addAll(pending.keySet());
         var shown = failed.stream().limit(MAX_FAILED_URIS_IN_MESSAGE).map(URI::getPath).collect(Collectors.joining(", "));
-        var more = failed.size() > MAX_FAILED_URIS_IN_MESSAGE ? " and " + (failed.size() - MAX_FAILED_URIS_IN_MESSAGE) + " more" : "";
+        var more = failed.size() > MAX_FAILED_URIS_IN_MESSAGE ? " and %d more".formatted(failed.size() - MAX_FAILED_URIS_IN_MESSAGE) : "";
         // prefer the first non-retryable error (e.g. a 403) over a later transient one, so it is not masked
-        var cause = fatal.isEmpty() ? last : fatal.values().iterator().next();
+        var cause = fatal.isEmpty() ? last : fatal.firstEntry().getValue();
         throw new IOException(
             "Unable to delete %d object(s) from bucket '%s' after %d attempt(s): [%s%s]. Check whether the GCS error is transient or the credentials lack the 'storage.objects.delete' permission."
                 .formatted(failed.size(), bucket, attempts, shown, more),

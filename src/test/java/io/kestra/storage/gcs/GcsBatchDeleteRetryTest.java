@@ -1,8 +1,6 @@
 package io.kestra.storage.gcs;
 
-import java.io.ByteArrayOutputStream;
 import java.io.IOException;
-import java.io.InputStream;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.URI;
@@ -40,6 +38,9 @@ class GcsBatchDeleteRetryTest {
     private static final URI EXECUTION_PREFIX = URI.create("kestra:///company/team/my-flow/executions/abc123/");
     private static final Pattern PART = Pattern.compile("Content-ID:\\s*<?([^>\\s]*)>?.*?DELETE\\s+\\S*?/o/([^?\\s]+)", Pattern.DOTALL | Pattern.CASE_INSENSITIVE);
 
+    /** Status that makes the stub leave the part out of an otherwise successful batch response. */
+    private static final int OMIT_PART = -1;
+
     /** Decides the HTTP status of one delete part, given the 1-based batch call number and the object name. */
     private interface PartStatus {
         int of(int call, String name);
@@ -63,7 +64,7 @@ class GcsBatchDeleteRetryTest {
 
     @Test
     void transientPerObjectError_isRetriedOnlyForFailedObject() throws Exception {
-        var gcs = start((call, name) -> call == 1 && name.equals(file(3)) ? 500 : 204, false);
+        var gcs = start((call, name) -> call == 1 && name.equals(file(3)) ? 500 : 204, call -> 0);
 
         var deleted = gcs.deleteByPrefix("main", "company.team", EXECUTION_PREFIX);
 
@@ -75,7 +76,7 @@ class GcsBatchDeleteRetryTest {
 
     @Test
     void persistentTransientError_failsAfterMaxAttemptsNamingObject() throws Exception {
-        var gcs = start((call, name) -> name.equals(file(3)) ? 500 : 204, false);
+        var gcs = start((call, name) -> name.equals(file(3)) ? 500 : 204, call -> 0);
 
         var e = assertThrows(IOException.class, () -> gcs.deleteByPrefix("main", "company.team", EXECUTION_PREFIX));
 
@@ -88,7 +89,7 @@ class GcsBatchDeleteRetryTest {
 
     @Test
     void nonRetryableError_failsWithoutRetry() throws Exception {
-        var gcs = start((call, name) -> name.equals(file(3)) ? 403 : 204, false);
+        var gcs = start((call, name) -> name.equals(file(3)) ? 403 : 204, call -> 0);
 
         var e = assertThrows(IOException.class, () -> gcs.deleteByPrefix("main", "company.team", EXECUTION_PREFIX));
 
@@ -99,7 +100,7 @@ class GcsBatchDeleteRetryTest {
 
     @Test
     void notFound_keepsReportingNotDeleted() throws Exception {
-        var gcs = start((call, name) -> name.equals(file(3)) ? 404 : 204, false);
+        var gcs = start((call, name) -> name.equals(file(3)) ? 404 : 204, call -> 0);
 
         var e = assertThrows(IOException.class, () -> gcs.deleteByPrefix("main", "company.team", EXECUTION_PREFIX));
 
@@ -110,7 +111,7 @@ class GcsBatchDeleteRetryTest {
 
     @Test
     void notFoundOnRetryAfterTransientError_countsAsDeleted() throws Exception {
-        var gcs = start((call, name) -> name.equals(file(3)) ? (call == 1 ? 500 : 404) : 204, false);
+        var gcs = start((call, name) -> name.equals(file(3)) ? (call == 1 ? 500 : 404) : 204, call -> 0);
 
         var deleted = gcs.deleteByPrefix("main", "company.team", EXECUTION_PREFIX);
 
@@ -120,15 +121,19 @@ class GcsBatchDeleteRetryTest {
 
     @Test
     void wholeBatchFailure_isRetried() throws Exception {
-        var gcs = start((call, name) -> 204, true);
+        var gcs = start((call, name) -> 204, call -> 500);
 
-        assertThrows(IOException.class, () -> gcs.deleteByPrefix("main", "company.team", EXECUTION_PREFIX));
+        var e = assertThrows(IOException.class, () -> gcs.deleteByPrefix("main", "company.team", EXECUTION_PREFIX));
+
+        assertThat(e.getMessage(), containsString("20 object(s)"));
+        assertThat(e.getMessage(), containsString("5 attempt(s)"));
+        assertThat(((StorageException) e.getCause()).getCode(), is(500));
         assertThat(batchCalls.get(), is(5));
     }
 
     @Test
     void mixedFatalAndTransientErrors_reportsFatalCauseAndRetriesOnlyTransient() throws Exception {
-        var gcs = start((call, name) -> name.equals(file(3)) ? 403 : (call == 1 && name.equals(file(5)) ? 503 : 204), false);
+        var gcs = start((call, name) -> name.equals(file(3)) ? 403 : (call == 1 && name.equals(file(5)) ? 503 : 204), call -> 0);
 
         var e = assertThrows(IOException.class, () -> gcs.deleteByPrefix("main", "company.team", EXECUTION_PREFIX));
 
@@ -179,8 +184,34 @@ class GcsBatchDeleteRetryTest {
     }
 
     @Test
+    void missingPartInSuccessfulResponse_isRetried() throws Exception {
+        // the SDK matches response parts to requests by position, so only a trailing part can go missing cleanly
+        var gcs = start((call, name) -> call == 1 && name.equals(file(OBJECTS - 1)) ? OMIT_PART : 204, call -> 0);
+
+        var deleted = gcs.deleteByPrefix("main", "company.team", EXECUTION_PREFIX);
+
+        assertThat(deleted, hasSize(OBJECTS));
+        assertThat(batchCalls.get(), is(2));
+        assertThat(batchedNames.get(1), contains(file(OBJECTS - 1)));
+    }
+
+    @Test
+    void scatteredTransientErrorsThatMakeProgress_doNotExhaustAttempts() throws Exception {
+        // file-i succeeds on call i+1, so each of the 7 rounds settles one more object (more rounds than max attempts)
+        var gcs = start((call, name) -> {
+            var index = Integer.parseInt(name.substring(name.lastIndexOf('-') + 1, name.indexOf(".ion")));
+            return index < 7 && index >= call ? 503 : 204;
+        }, call -> 0);
+
+        var deleted = gcs.deleteByPrefix("main", "company.team", EXECUTION_PREFIX);
+
+        assertThat(deleted, hasSize(OBJECTS));
+        assertThat(batchCalls.get(), is(7));
+    }
+
+    @Test
     void purgeByLastModified_retriesTransientPerObjectError() throws Exception {
-        var gcs = start((call, name) -> call == 1 && name.equals(file(7)) ? 500 : 204, false);
+        var gcs = start((call, name) -> call == 1 && name.equals(file(7)) ? 500 : 204, call -> 0);
 
         var purged = gcs.purgeByLastModified(
             "main", "company.team", EXECUTION_PREFIX,
@@ -190,10 +221,6 @@ class GcsBatchDeleteRetryTest {
         assertThat(purged, hasSize(OBJECTS));
         assertThat(batchCalls.get(), is(2));
         assertThat(batchedNames.get(1), contains(file(7)));
-    }
-
-    private GcsStorage start(PartStatus status, boolean failWholeBatch) throws IOException {
-        return start(status, call -> failWholeBatch ? 500 : 0);
     }
 
     /** {@code wholeBatchStatus} maps a batch call number to an HTTP error failing the whole batch, or 0 to process it. */
@@ -223,7 +250,7 @@ class GcsBatchDeleteRetryTest {
     private void handle(HttpExchange exchange, PartStatus status, IntUnaryOperator wholeBatchStatus) throws IOException {
         var method = exchange.getRequestMethod();
         var path = exchange.getRequestURI().getPath();
-        var body = new String(readAll(exchange.getRequestBody()), StandardCharsets.ISO_8859_1);
+        var body = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.ISO_8859_1);
 
         if ("GET".equals(method) && path.equals("/storage/v1/b/bucket/o")) {
             var items = new StringBuilder();
@@ -254,7 +281,10 @@ class GcsBatchDeleteRetryTest {
                 names.add(name);
                 resp.append("--batch_stub\r\nContent-Type: application/http\r\nContent-ID: <response-").append(matcher.group(1)).append(">\r\n\r\n");
                 var code = status.of(call, name);
-                if (code == 204) {
+                if (code == OMIT_PART) {
+                    // drop the part header written above
+                    resp.setLength(resp.lastIndexOf("--batch_stub"));
+                } else if (code == 204) {
                     resp.append("HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n");
                 } else {
                     var err = error(code);
@@ -274,12 +304,6 @@ class GcsBatchDeleteRetryTest {
     private static String error(int code) {
         return "{\"error\":{\"code\":" + code + ",\"message\":\"" + INTERNAL_ERROR + "\",\"errors\":[{\"message\":\"" + INTERNAL_ERROR
             + "\",\"domain\":\"global\",\"reason\":\"backendError\"}]}}";
-    }
-
-    private static byte[] readAll(InputStream in) throws IOException {
-        var out = new ByteArrayOutputStream();
-        in.transferTo(out);
-        return out.toByteArray();
     }
 
     private static void send(HttpExchange exchange, int status, String contentType, String body) throws IOException {
