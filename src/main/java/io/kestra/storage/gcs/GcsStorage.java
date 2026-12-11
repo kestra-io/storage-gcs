@@ -68,9 +68,8 @@ public class GcsStorage implements StorageInterface, PresignableStorage, GcsConf
     private static final int BATCH_SUBMIT_MAX_ATTEMPTS = 5;
     private static final int MAX_FAILED_URIS_IN_MESSAGE = 10;
 
-    // Exponential backoff with jitter: 500ms, 1s, 2s, 4s, capped at 8s.
+    // Exponential backoff with jitter: 500ms, 1s, 2s, 4s between the 5 attempts (each delay is jittered to 50-100%).
     private static final long RETRY_BACKOFF_BASE_MS = 500;
-    private static final long RETRY_BACKOFF_CAP_MS = 8_000;
 
     private static final Duration MAX_SIGNED_URL_TTL = Duration.ofDays(7);
     private static final String CANNOT_SIGN_MESSAGE = "The GCS credentials of bucket '%s' cannot sign URLs. Configure a service account key, or grant 'iam.serviceAccounts.signBlob' to the service account of the default credentials.";
@@ -605,9 +604,10 @@ public class GcsStorage implements StorageInterface, PresignableStorage, GcsConf
 
     /**
      * Submits the given deletes as GCS batches, re-submitting only the objects that failed transiently.
-     * A whole-batch submit failure retries every pending object; a retryable per-object error inside a
-     * successful batch response retries just that object. A {@link StorageBatch} is single-use, so a fresh
-     * batch is built on every attempt.
+     * The SDK runs batches of 100 operations sequentially, so when a submit fails midway the results of the
+     * sub-batches that already completed are kept and only the remaining objects are retried. A retryable
+     * per-object error inside a successful batch response retries just that object. A {@link StorageBatch}
+     * is single-use, so a fresh batch is built on every attempt.
      *
      * @return per-URI deletion outcome ({@code true} when the object was deleted)
      * @throws IOException when some objects could not be deleted after all attempts, or on a non-retryable error
@@ -626,29 +626,37 @@ public class GcsStorage implements StorageInterface, PresignableStorage, GcsConf
             var results = new LinkedHashMap<URI, StorageBatchResult<Boolean>>();
             pending.forEach((uri, blobId) -> results.put(uri, batch.delete(blobId)));
 
-            var next = new LinkedHashMap<URI, BlobId>();
+            StorageException submitError = null;
             try {
                 batch.submit();
             } catch (StorageException e) {
+                submitError = e;
                 last = e;
-                maybeDeleted.addAll(pending.keySet());
-                next.putAll(pending);
-                retryRound(attempts, next.size(), e);
-                pending = next;
-                continue;
             }
+            var submitRetryable = submitError != null && submitError.isRetryable();
 
-            StorageException roundError = null;
+            var next = new LinkedHashMap<URI, BlobId>();
+            StorageException roundError = submitError;
             for (var entry : results.entrySet()) {
                 var uri = entry.getKey();
+                var result = entry.getValue();
+                if (result != null && !result.completed()) {
+                    // only after a failed submit: this object's sub-batch never ran
+                    if (submitRetryable) {
+                        maybeDeleted.add(uri);
+                        next.put(uri, pending.get(uri));
+                    } else {
+                        fatal.put(uri, submitError);
+                    }
+                    continue;
+                }
                 try {
-                    var result = entry.getValue();
                     var deleted = result != null && Boolean.TRUE.equals(result.get());
                     // a 404 after a transient failure means an earlier attempt did delete the object
                     outcome.put(uri, deleted || (result != null && maybeDeleted.contains(uri)));
                 } catch (StorageException e) {
                     last = e;
-                    if (isRetryable(e)) {
+                    if (e.isRetryable()) {
                         roundError = e;
                         maybeDeleted.add(uri);
                         next.put(uri, pending.get(uri));
@@ -657,10 +665,14 @@ public class GcsStorage implements StorageInterface, PresignableStorage, GcsConf
                     }
                 }
             }
+            pending = next;
+            // a non-retryable submit failure (e.g. 401/403) will not heal by retrying
+            if (submitError != null && !submitRetryable) {
+                break;
+            }
             if (!next.isEmpty()) {
                 retryRound(attempts, next.size(), roundError);
             }
-            pending = next;
         }
 
         if (pending.isEmpty() && fatal.isEmpty()) {
@@ -671,9 +683,12 @@ public class GcsStorage implements StorageInterface, PresignableStorage, GcsConf
         failed.addAll(pending.keySet());
         var shown = failed.stream().limit(MAX_FAILED_URIS_IN_MESSAGE).map(URI::getPath).collect(Collectors.joining(", "));
         var more = failed.size() > MAX_FAILED_URIS_IN_MESSAGE ? " and " + (failed.size() - MAX_FAILED_URIS_IN_MESSAGE) + " more" : "";
+        // prefer the first non-retryable error (e.g. a 403) over a later transient one, so it is not masked
+        var cause = fatal.isEmpty() ? last : fatal.values().iterator().next();
         throw new IOException(
-            "Unable to delete " + failed.size() + " object(s) from bucket '" + bucket + "' after " + attempts + " attempt(s): [" + shown + more + "]",
-            last
+            "Unable to delete %d object(s) from bucket '%s' after %d attempt(s): [%s%s]. Check whether the GCS error is transient or the credentials lack the 'storage.objects.delete' permission."
+                .formatted(failed.size(), bucket, attempts, shown, more),
+            cause
         );
     }
 
@@ -686,12 +701,8 @@ public class GcsStorage implements StorageInterface, PresignableStorage, GcsConf
         sleepBackoff(attempt);
     }
 
-    private static boolean isRetryable(StorageException e) {
-        return e.isRetryable() || e.getCode() == 429 || (e.getCode() >= 500 && e.getCode() < 600);
-    }
-
     private static void sleepBackoff(int attempt) {
-        var delay = Math.min(RETRY_BACKOFF_CAP_MS, RETRY_BACKOFF_BASE_MS << Math.min(attempt - 1, 20));
+        var delay = RETRY_BACKOFF_BASE_MS << (attempt - 1);
         var jittered = delay / 2 + ThreadLocalRandom.current().nextLong(delay / 2 + 1);
         try {
             Thread.sleep(jittered);

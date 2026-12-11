@@ -13,6 +13,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.IntUnaryOperator;
 import java.util.regex.Pattern;
 
 import org.junit.jupiter.api.AfterEach;
@@ -45,6 +46,7 @@ class GcsBatchDeleteRetryTest {
     }
 
     private HttpServer server;
+    private int objects = OBJECTS;
     private final AtomicInteger batchCalls = new AtomicInteger();
     private final List<List<String>> batchedNames = new CopyOnWriteArrayList<>();
 
@@ -125,6 +127,58 @@ class GcsBatchDeleteRetryTest {
     }
 
     @Test
+    void mixedFatalAndTransientErrors_reportsFatalCauseAndRetriesOnlyTransient() throws Exception {
+        var gcs = start((call, name) -> name.equals(file(3)) ? 403 : (call == 1 && name.equals(file(5)) ? 503 : 204), false);
+
+        var e = assertThrows(IOException.class, () -> gcs.deleteByPrefix("main", "company.team", EXECUTION_PREFIX));
+
+        assertThat(e.getMessage(), containsString("file-3.ion"));
+        assertThat(e.getMessage(), not(containsString("file-5.ion")));
+        assertThat(e.getMessage(), containsString("1 object(s)"));
+        assertThat(((StorageException) e.getCause()).getCode(), is(403));
+        assertThat(batchCalls.get(), is(2));
+        assertThat(batchedNames.get(1), contains(file(5)));
+    }
+
+    @Test
+    void wholeBatchFailureOnce_thenSuccess() throws Exception {
+        var gcs = start((call, name) -> 204, call -> call == 1 ? 500 : 0);
+
+        var deleted = gcs.deleteByPrefix("main", "company.team", EXECUTION_PREFIX);
+
+        assertThat(deleted, hasSize(OBJECTS));
+        assertThat(batchCalls.get(), is(2));
+        assertThat(batchedNames, hasSize(1));
+        assertThat(batchedNames.get(0), hasSize(OBJECTS));
+    }
+
+    @Test
+    void nonRetryableWholeBatchFailure_failsWithoutRetry() throws Exception {
+        var gcs = start((call, name) -> 204, call -> 403);
+
+        var e = assertThrows(IOException.class, () -> gcs.deleteByPrefix("main", "company.team", EXECUTION_PREFIX));
+
+        assertThat(e.getMessage(), containsString("storage.objects.delete"));
+        assertThat(((StorageException) e.getCause()).getCode(), is(403));
+        assertThat(batchCalls.get(), is(1));
+    }
+
+    @Test
+    void lateSubBatchFailure_resendsOnlyNotCompletedObjects() throws Exception {
+        objects = 250;
+        // the SDK sends 3 sequential sub-batches (100, 100, 50); the third one fails as a whole on its first try
+        var gcs = start((call, name) -> 204, call -> call == 3 ? 500 : 0);
+
+        var deleted = gcs.deleteByPrefix("main", "company.team", EXECUTION_PREFIX);
+
+        assertThat(deleted, hasSize(250));
+        assertThat(batchCalls.get(), is(4));
+        assertThat(batchedNames.stream().map(List::size).toList(), contains(100, 100, 50));
+        assertThat(batchedNames.get(2), hasItem(file(249)));
+        assertThat(batchedNames.get(2), not(hasItem(file(0))));
+    }
+
+    @Test
     void purgeByLastModified_retriesTransientPerObjectError() throws Exception {
         var gcs = start((call, name) -> call == 1 && name.equals(file(7)) ? 500 : 204, false);
 
@@ -139,10 +193,15 @@ class GcsBatchDeleteRetryTest {
     }
 
     private GcsStorage start(PartStatus status, boolean failWholeBatch) throws IOException {
+        return start(status, call -> failWholeBatch ? 500 : 0);
+    }
+
+    /** {@code wholeBatchStatus} maps a batch call number to an HTTP error failing the whole batch, or 0 to process it. */
+    private GcsStorage start(PartStatus status, IntUnaryOperator wholeBatchStatus) throws IOException {
         server = HttpServer.create(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0);
         server.createContext("/", exchange -> {
             try {
-                handle(exchange, status, failWholeBatch);
+                handle(exchange, status, wholeBatchStatus);
             } catch (Exception e) {
                 exchange.sendResponseHeaders(599, -1);
             } finally {
@@ -161,14 +220,14 @@ class GcsBatchDeleteRetryTest {
         return GcsStorage.builder().bucket("bucket").storage(storage).build();
     }
 
-    private void handle(HttpExchange exchange, PartStatus status, boolean failWholeBatch) throws IOException {
+    private void handle(HttpExchange exchange, PartStatus status, IntUnaryOperator wholeBatchStatus) throws IOException {
         var method = exchange.getRequestMethod();
         var path = exchange.getRequestURI().getPath();
         var body = new String(readAll(exchange.getRequestBody()), StandardCharsets.ISO_8859_1);
 
         if ("GET".equals(method) && path.equals("/storage/v1/b/bucket/o")) {
             var items = new StringBuilder();
-            for (var i = 0; i < OBJECTS; i++) {
+            for (var i = 0; i < objects; i++) {
                 if (i > 0) {
                     items.append(',');
                 }
@@ -181,8 +240,9 @@ class GcsBatchDeleteRetryTest {
 
         if ("POST".equals(method) && path.startsWith("/batch")) {
             var call = batchCalls.incrementAndGet();
-            if (failWholeBatch) {
-                send(exchange, 500, "application/json", error(500));
+            var wholeBatch = wholeBatchStatus.applyAsInt(call);
+            if (wholeBatch != 0) {
+                send(exchange, wholeBatch, "application/json", error(wholeBatch));
                 return;
             }
 
