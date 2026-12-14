@@ -14,6 +14,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.time.OffsetDateTime;
 import java.util.*;
+import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
@@ -64,8 +65,11 @@ public class GcsStorage implements StorageInterface, PresignableStorage, GcsConf
     // The GCS JSON batch endpoint intermittently returns transient "server(s) are not
     // responding" errors that the client does not retry on its own. Re-submit a fresh
     // batch with a short backoff to absorb those before failing.
-    private static final int BATCH_SUBMIT_MAX_ATTEMPTS = 3;
-    private static final long BATCH_SUBMIT_RETRY_BACKOFF_MS = 500;
+    private static final int BATCH_SUBMIT_MAX_ATTEMPTS = 5;
+    private static final int MAX_FAILED_URIS_IN_MESSAGE = 10;
+
+    // Exponential backoff with jitter: 500ms, 1s, 2s, 4s between the 5 attempts (each delay is jittered to 50-100%).
+    private static final long RETRY_BACKOFF_BASE_MS = 500;
 
     private static final Duration MAX_SIGNED_URL_TTL = Duration.ofDays(7);
     private static final String CANNOT_SIGN_MESSAGE = "The GCS credentials of bucket '%s' cannot sign URLs. Configure a service account key, or grant 'iam.serviceAccounts.signBlob' to the service account of the default credentials.";
@@ -599,45 +603,121 @@ public class GcsStorage implements StorageInterface, PresignableStorage, GcsConf
     }
 
     /**
-     * Submits the given deletes as a GCS batch, rebuilding and re-submitting a fresh batch on
-     * transient {@link StorageException}s. A {@link StorageBatch} is single-use, so the batch is
-     * recreated on every attempt rather than re-submitting the same instance.
+     * Submits the given deletes as GCS batches, re-submitting only the objects that failed transiently.
+     * The SDK runs batches of 100 operations sequentially, so when a submit fails midway the results of the
+     * sub-batches that already completed are kept and only the remaining objects are retried. A retryable
+     * per-object error inside a successful batch response retries just that object. A {@link StorageBatch}
+     * is single-use, so a fresh batch is built on every attempt.
      *
      * @return per-URI deletion outcome ({@code true} when the object was deleted)
+     * @throws IOException when some objects could not be deleted after all attempts, or on a non-retryable error
      */
-    private Map<URI, Boolean> batchDeleteWithRetry(Map<URI, BlobId> toDelete) {
+    private Map<URI, Boolean> batchDeleteWithRetry(Map<URI, BlobId> toDelete) throws IOException {
+        var outcome = new LinkedHashMap<URI, Boolean>();
+        var pending = new LinkedHashMap<>(toDelete);
+        var maybeDeleted = new HashSet<URI>();
+        var fatal = new LinkedHashMap<URI, StorageException>();
         StorageException last = null;
-        for (int attempt = 1; attempt <= BATCH_SUBMIT_MAX_ATTEMPTS; attempt++) {
-            StorageBatch batch = this.storage.batch();
-            Map<URI, StorageBatchResult<Boolean>> results = new LinkedHashMap<>();
-            toDelete.forEach((uri, blobId) -> results.put(uri, batch.delete(blobId)));
+        var attempts = 0;
+        // consecutive rounds without progress; reset whenever a round settles at least one object, so a huge
+        // delete made of many sub-batches is not failed by scattered transient errors that each make progress
+        var stalled = 0;
 
+        while (!pending.isEmpty() && stalled < BATCH_SUBMIT_MAX_ATTEMPTS) {
+            attempts++;
+            var batch = this.storage.batch();
+            var results = new LinkedHashMap<URI, StorageBatchResult<Boolean>>();
+            pending.forEach((uri, blobId) -> results.put(uri, batch.delete(blobId)));
+
+            StorageException submitError = null;
             try {
                 batch.submit();
             } catch (StorageException e) {
+                submitError = e;
                 last = e;
-                if (attempt < BATCH_SUBMIT_MAX_ATTEMPTS) {
-                    log.warn("GCS batch submit failed (attempt {}/{}), retrying: {}",
-                        attempt, BATCH_SUBMIT_MAX_ATTEMPTS, e.getMessage());
-                    sleepBackoff(attempt);
+            }
+            var submitRetryable = submitError != null && submitError.isRetryable();
+
+            var next = new LinkedHashMap<URI, BlobId>();
+            var roundError = submitError;
+            for (var entry : results.entrySet()) {
+                var uri = entry.getKey();
+                var result = entry.getValue();
+                if (!result.completed()) {
+                    if (submitError == null) {
+                        // 2xx batch response without this object's part: its outcome is unknown, so retry it
+                        roundError = new StorageException(0, "GCS batch response is missing the result for this object");
+                        last = roundError;
+                    } else if (!submitRetryable) {
+                        fatal.put(uri, submitError);
+                        continue;
+                    }
+                    // otherwise the submit failed and this object's sub-batch never ran
+                    maybeDeleted.add(uri);
+                    next.put(uri, pending.get(uri));
                     continue;
                 }
-                throw e;
+                try {
+                    // a 404 after a transient failure means an earlier attempt did delete the object
+                    outcome.put(uri, Boolean.TRUE.equals(result.get()) || maybeDeleted.contains(uri));
+                } catch (StorageException e) {
+                    last = e;
+                    if (e.isRetryable()) {
+                        roundError = e;
+                        maybeDeleted.add(uri);
+                        next.put(uri, pending.get(uri));
+                    } else {
+                        fatal.put(uri, e);
+                    }
+                }
             }
+            var progressed = next.size() < pending.size();
+            pending = next;
+            // a non-retryable submit failure (e.g. 401/403) will not heal by retrying
+            if (submitError != null && !submitRetryable) {
+                break;
+            }
+            // a round that settled something counts as the first attempt of a new series
+            stalled = progressed ? 1 : stalled + 1;
+            if (!next.isEmpty()) {
+                retryRound(stalled, next.size(), roundError);
+            }
+        }
 
-            Map<URI, Boolean> outcome = new LinkedHashMap<>();
-            results.forEach((uri, result) -> outcome.put(uri, result != null && Boolean.TRUE.equals(result.get())));
+        if (pending.isEmpty() && fatal.isEmpty()) {
             return outcome;
         }
-        throw last; // unreachable: the loop either returns or throws
+
+        var failed = new ArrayList<URI>(fatal.keySet());
+        failed.addAll(pending.keySet());
+        var shown = failed.stream().limit(MAX_FAILED_URIS_IN_MESSAGE).map(URI::getPath).collect(Collectors.joining(", "));
+        var more = failed.size() > MAX_FAILED_URIS_IN_MESSAGE ? " and %d more".formatted(failed.size() - MAX_FAILED_URIS_IN_MESSAGE) : "";
+        // prefer the first non-retryable error (e.g. a 403) over a later transient one, so it is not masked
+        var cause = fatal.isEmpty() ? last : fatal.firstEntry().getValue();
+        throw new IOException(
+            "Unable to delete %d object(s) from bucket '%s' after %d attempt(s): [%s%s]. Check whether the GCS error is transient or the credentials lack the 'storage.objects.delete' permission."
+                .formatted(failed.size(), bucket, attempts, shown, more),
+            cause
+        );
+    }
+
+    private void retryRound(int attempt, int count, StorageException cause) {
+        if (attempt >= BATCH_SUBMIT_MAX_ATTEMPTS) {
+            return;
+        }
+        log.warn("GCS batch delete: {} object(s) failed (code {}) on attempt {}/{}, retrying: {}",
+            count, cause.getCode(), attempt, BATCH_SUBMIT_MAX_ATTEMPTS, cause.getMessage());
+        sleepBackoff(attempt);
     }
 
     private static void sleepBackoff(int attempt) {
+        var delay = RETRY_BACKOFF_BASE_MS << (attempt - 1);
+        var jittered = delay / 2 + ThreadLocalRandom.current().nextLong(delay / 2 + 1);
         try {
-            Thread.sleep(BATCH_SUBMIT_RETRY_BACKOFF_MS * attempt);
+            Thread.sleep(jittered);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
-            throw new StorageException(0, "Interrupted while retrying GCS batch submit", e);
+            throw new StorageException(0, "Interrupted while retrying GCS batch delete", e);
         }
     }
 
